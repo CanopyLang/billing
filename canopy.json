@@ -1,0 +1,19 @@
+{
+    "type": "package",
+    "name": "canopy/billing",
+    "summary": "In-app purchases and entitlements via the canopy/native module ABI — products/purchase/restore as one-shot Cmds, entitlement changes as a streaming Sub. Android backed by a host BillingModule (fake store now, Play Billing later); pixels never involved, only JSON.",
+    "license": "BSD-3-Clause",
+    "version": "1.0.0",
+    "exposed-modules": [
+        "Billing"
+    ],
+    "canopy-version": "0.19.0 <= v < 0.20.0",
+    "dependencies": {
+        "canopy/core": "1.0.0 <= v < 2.0.0",
+        "canopy/json": "1.0.0 <= v < 2.0.0",
+        "canopy/native": "0.1.0 <= v < 1.0.0"
+    },
+    "test-dependencies": {
+        "canopy/test": "1.0.0 <= v < 3.0.0"
+    }
+}

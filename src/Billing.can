@@ -1,0 +1,392 @@
+effect module Billing where { command = MyCmd, subscription = MySub } exposing
+    ( Product, Entitlement, Purchase, Error(..)
+    , getProducts, purchase, restore
+    , entitlementChanges
+    )
+
+{-| In-app purchases and entitlements — the `canopy/billing` capability.
+
+Built on `canopy/native`'s `Native.Module`, this package exposes a store's products, runs a
+purchase, restores prior purchases, and — crucially — keeps the app's *entitlement* in sync
+through a **streaming subscription**. Because it has a `subscription`, it is an `effect
+module` in a `canopy/*` package (the only kind allowed to declare one), exactly like
+`Http`: the one-shot operations are `Cmd`s built on `Native.Module.call`, and the live
+entitlement feed is a `Sub` built on `Native.Module.callStreaming`. Nothing binary ever
+crosses — products, purchases and entitlements are plain JSON.
+
+The host module is `com.canopyhost.modules.BillingModule` (Android) — today a **fake store**
+(one hardcoded lifetime-unlock product; `purchase` resolves immediately and *also* emits an
+`entitlementChanges` event so the Sub fires; `restore` returns the persisted entitlement).
+The entitlement is persisted host-side (a secure key/value store) so it survives restarts.
+The real Play Billing swap is entirely internal to `BillingModule.java` — this Canopy
+surface and the JSON wire contract do not change.
+
+    import Billing
+    import Native.Module as NM
+
+    type Msg
+        = GotProducts (Result Billing.Error (List Billing.Product))
+        | Bought (Result Billing.Error Billing.Purchase)
+        | Restored (Result Billing.Error Billing.Entitlement)
+        | EntitlementChanged Billing.Entitlement
+
+    -- list what's for sale:
+    Billing.getProducts GotProducts
+
+    -- buy the lifetime unlock (resolves Bought AND fires the Sub below):
+    Billing.purchase "lifetime_unlock" Bought
+
+    -- keep the UI's lock state live:
+    subscriptions model =
+        Billing.entitlementChanges EntitlementChanged
+
+# Types
+@docs Product, Entitlement, Purchase, Error
+
+# Commands
+@docs getProducts, purchase, restore
+
+# Subscription
+@docs entitlementChanges
+
+-}
+
+import Json.Decode as Decode
+import Json.Encode as Encode
+import Native.Module as NM
+import Process
+import Task exposing (Task)
+
+
+
+-- TYPES
+
+
+{-| A purchasable item the store offers. `priceText` is the store-formatted, localized price
+string (e.g. `"$4.99"`) — never do currency math on it; it is for display only.
+
+  - `id` — the product identifier (the SKU you pass to [`purchase`](#purchase)).
+  - `title` / `description` — store-listing copy.
+  - `priceText` — localized, formatted price for display.
+  - `priceMicros` — the price in micro-units of `currencyCode` (1_000_000 = one unit), for
+    analytics/comparison only.
+  - `currencyCode` — ISO 4217 currency of `priceMicros`.
+-}
+type alias Product =
+    { id : String
+    , title : String
+    , description : String
+    , priceText : String
+    , priceMicros : Int
+    , currencyCode : String
+    }
+
+
+{-| The app's current entitlement — the single source of truth for "is the paid feature
+unlocked?". Emitted by [`entitlementChanges`](#entitlementChanges), returned by
+[`restore`](#restore), and (on success) implied by [`purchase`](#purchase).
+
+  - `isActive` — whether the entitlement is currently granted.
+  - `productId` — the product that granted it (`""` when none).
+-}
+type alias Entitlement =
+    { isActive : Bool
+    , productId : String
+    }
+
+
+{-| The outcome of a completed [`purchase`](#purchase). Carries the resulting
+[`Entitlement`](#Entitlement) plus the store transaction id (for receipt/audit). The host
+has already *acknowledged* the purchase with the store before this resolves (an
+unacknowledged purchase is auto-refunded by real stores — the fake store mirrors the
+acknowledge step so the contract is identical).
+
+  - `productId` — the purchased product.
+  - `transactionId` — the store's opaque transaction/order id.
+  - `entitlement` — the entitlement now in effect.
+-}
+type alias Purchase =
+    { productId : String
+    , transactionId : String
+    , entitlement : Entitlement
+    }
+
+
+{-| Why a billing operation failed, layered on top of [`Native.Module.Error`](Native-Module#Error).
+
+`Native.Module` already distinguishes transport failures (`ModuleNotFound`, `Decode`,
+`Cancelled`) from a native `Rejected payload`. Billing re-reads that `Rejected` payload into
+a store-meaningful shape so callers can branch on user-cancel vs. a real failure:
+
+  - `UserCancelled` — the user dismissed the store sheet (NOT an error to surface loudly).
+  - `ItemUnavailable` — the product id is unknown / not purchasable in this region.
+  - `AlreadyOwned` — the product is already owned (treat as success: restore instead).
+  - `StoreError String` — any other store/billing failure, with the native message.
+  - `Transport NM.Error` — the call never reached the store (module missing, decode, cancel).
+-}
+type Error
+    = UserCancelled
+    | ItemUnavailable
+    | AlreadyOwned
+    | StoreError String
+    | Transport NM.Error
+
+
+
+-- DECODERS (internal)
+
+
+productDecoder : Decode.Decoder Product
+productDecoder =
+    Decode.map6 Product
+        (Decode.field "id" Decode.string)
+        (Decode.field "title" Decode.string)
+        (Decode.field "description" Decode.string)
+        (Decode.field "priceText" Decode.string)
+        (Decode.field "priceMicros" Decode.int)
+        (Decode.field "currencyCode" Decode.string)
+
+
+productsDecoder : Decode.Decoder (List Product)
+productsDecoder =
+    Decode.field "products" (Decode.list productDecoder)
+
+
+entitlementDecoder : Decode.Decoder Entitlement
+entitlementDecoder =
+    Decode.map2 Entitlement
+        (Decode.field "isActive" Decode.bool)
+        (Decode.field "productId" Decode.string)
+
+
+purchaseDecoder : Decode.Decoder Purchase
+purchaseDecoder =
+    Decode.map3 Purchase
+        (Decode.field "productId" Decode.string)
+        (Decode.field "transactionId" Decode.string)
+        (Decode.field "entitlement" entitlementDecoder)
+
+
+
+-- ERROR MAPPING
+
+
+{-| Re-read a `Native.Module.Error` into the store-meaningful `Billing.Error`. A native
+`Rejected "code:message"` payload (the shape `native-module.js` produces) carries the
+store's reason code in the part before the first colon; anything else stays `Transport`. -}
+toBillingError : NM.Error -> Error
+toBillingError err =
+    case err of
+        NM.Rejected payload ->
+            case codeOf payload of
+                "user_cancelled" ->
+                    UserCancelled
+
+                "item_unavailable" ->
+                    ItemUnavailable
+
+                "already_owned" ->
+                    AlreadyOwned
+
+                _ ->
+                    StoreError payload
+
+        other ->
+            Transport other
+
+
+codeOf : String -> String
+codeOf payload =
+    case String.split ":" payload of
+        code :: _ ->
+            code
+
+        [] ->
+            payload
+
+
+mapResult : (Result Error a -> msg) -> Result NM.Error a -> msg
+mapResult toMsg result =
+    toMsg (Result.mapError toBillingError result)
+
+
+
+-- COMMANDS (one-shot async Cmds — Native.Module.call, exactly like Image.* / Echo.send)
+--
+-- Each command builds, AT THE CALL SITE (where the result type `a` is still known), the
+-- whole call → decode → map → sendToApp pipeline as a `Task Never msg`, and hands that
+-- erased task to the manager. This is the type-erasure trick: the manager only ever spawns
+-- `Task Never msg`, so it does not need to know the per-command result type (the analog of
+-- Http storing an opaque `Expect msg`). `Task.attempt`/`map` collapse the `Result` into the
+-- caller's `msg` before erasure, so the `Result NM.Error a` never escapes this module.
+
+
+{-| List the products the store offers. The fake store returns a single hardcoded
+lifetime-unlock product; the real Play Billing store returns its queried SKUs. -}
+getProducts : (Result Error (List Product) -> msg) -> Cmd msg
+getProducts toMsg =
+    callCmd "getProducts" Encode.null productsDecoder toMsg
+
+
+{-| Buy `productId`. On success the host has acknowledged the purchase with the store and
+persisted the entitlement, AND emitted an [`entitlementChanges`](#entitlementChanges) event,
+so a Sub-subscribed model updates its lock state even without reading this result. -}
+purchase : String -> (Result Error Purchase -> msg) -> Cmd msg
+purchase productId toMsg =
+    callCmd "purchase"
+        (Encode.object [ ( "productId", Encode.string productId ) ])
+        purchaseDecoder
+        toMsg
+
+
+{-| Restore prior purchases — returns the persisted [`Entitlement`](#Entitlement) (the fake
+store reads its cached value; the real store re-queries the account's owned products). Call
+this on first launch / sign-in / a "Restore purchases" button. -}
+restore : (Result Error Entitlement -> msg) -> Cmd msg
+restore toMsg =
+    callCmd "restore" Encode.null entitlementDecoder toMsg
+
+
+{-| Build a one-shot Cmd: an erased `Call (Task Never msg)`. The decoder + toMsg are baked in
+here while the result type `a` is known, collapsing call → decode → map into ONE
+`Task Never msg`; the manager just spawns it. This is the type-erasure that lets the `Call`
+constructor be monomorphic in `msg` only (the analog of Http's opaque `Expect msg`). The
+`Result NM.Error a` is folded into the caller's `msg` here (success and failure both become a
+`Task.succeed msg`), so it never escapes this module and the task cannot fail. -}
+callCmd : String -> Encode.Value -> Decode.Decoder a -> (Result Error a -> msg) -> Cmd msg
+callCmd method args decoder toMsg =
+    NM.call "Billing" method args decoder
+        |> Task.map (\a -> mapResult toMsg (Ok a))
+        |> Task.onError (\e -> Task.succeed (mapResult toMsg (Err e)))
+        |> Call
+        |> command
+
+
+
+-- SUBSCRIPTION (streaming Sub — Native.Module.callStreaming, like Http.track)
+
+
+{-| Subscribe to live entitlement changes. The host emits an [`Entitlement`](#Entitlement)
+on every change: after a [`purchase`](#purchase), after a [`restore`](#restore) that flips
+state, and (with real Play Billing) on out-of-band changes like a refund or a subscription
+lapse. This is the single source of truth for the UI's lock state — wire it in
+`subscriptions` and the rest of the app reacts to one `Msg`. -}
+entitlementChanges : (Entitlement -> msg) -> Sub msg
+entitlementChanges toMsg =
+    subscription (Listen toMsg)
+
+
+
+-- COMMANDS and SUBSCRIPTIONS (effect-manager plumbing — mirrors Http.can)
+--
+-- A `Call` carries ONE fully-erased `Task Never msg`: the call → decode → error-map → toMsg
+-- pipeline already collapsed into the caller's `msg` (see callCmd). The per-command result
+-- type is gone, so the constructor is monomorphic in `msg`, and `cmdMap` is just a
+-- `Task.map func` over the produced message (the analog of Http's `mapExpect`).
+
+
+type MyCmd msg
+    = Call (Task Never msg)
+
+
+cmdMap : (a -> b) -> MyCmd a -> MyCmd b
+cmdMap func (Call task) =
+    Call (Task.map func task)
+
+
+type MySub msg
+    = Listen (Entitlement -> msg)
+
+
+subMap : (a -> b) -> MySub a -> MySub b
+subMap func (Listen toMsg) =
+    Listen (toMsg >> func)
+
+
+
+-- EFFECT MANAGER
+
+
+type alias State msg =
+    { sub : Maybe Process.Id
+    , subs : List (MySub msg)
+    }
+
+
+init : Task Never (State msg)
+init =
+    Task.succeed (State Nothing [])
+
+
+type alias MyRouter msg =
+    Platform.Router msg SelfMsg
+
+
+onEffects : MyRouter msg -> List (MyCmd msg) -> List (MySub msg) -> State msg -> Task Never (State msg)
+onEffects router cmds subs state =
+    runCmds router cmds
+        |> Task.andThen (\_ -> updateSub router subs state)
+
+
+runCmds : MyRouter msg -> List (MyCmd msg) -> Task Never ()
+runCmds router cmds =
+    case cmds of
+        [] ->
+            Task.succeed ()
+
+        (Call task) :: rest ->
+            -- Spawn each call in its own process (like Http spawns each request) so a slow
+            -- purchase never blocks a getProducts issued in the same batch; the spawned task
+            -- delivers its message to the app when it resolves.
+            Process.spawn (Task.andThen (Platform.sendToApp router) task)
+                |> Task.andThen (\_ -> runCmds router rest)
+
+
+updateSub : MyRouter msg -> List (MySub msg) -> State msg -> Task Never (State msg)
+updateSub router subs state =
+    case ( subs, state.sub ) of
+        ( [], Just pid ) ->
+            -- No more listeners: kill the streaming process.
+            Process.kill pid
+                |> Task.andThen (\_ -> Task.succeed (State Nothing []))
+
+        ( [], Nothing ) ->
+            Task.succeed (State Nothing [])
+
+        ( _, Just _ ) ->
+            -- Already streaming: just refresh the listener list (one shared stream).
+            Task.succeed { state | subs = subs }
+
+        ( _, Nothing ) ->
+            -- First listener: spawn ONE streaming call; each native emit -> sendToSelf. The
+            -- streaming task cannot actually fail (native-module.js's callStreaming resolves
+            -- the Process.Id synchronously), but its declared error type is NM.Error, so we
+            -- absorb it to Never — on the impossible failure we simply keep no pid.
+            NM.callStreaming "Billing" "entitlementChanges" Encode.null (\v -> Platform.sendToSelf router v)
+                |> Task.map (\pid -> State (Just pid) subs)
+                |> Task.onError (\_ -> Task.succeed { state | subs = subs })
+
+
+
+-- SELF MESSAGES (a streamed entitlement event -> every listener)
+
+
+type alias SelfMsg =
+    Decode.Value
+
+
+onSelfMsg : MyRouter msg -> SelfMsg -> State msg -> Task Never (State msg)
+onSelfMsg router raw state =
+    case Decode.decodeValue entitlementDecoder raw of
+        Ok ent ->
+            Task.sequence (List.map (sendOne router ent) state.subs)
+                |> Task.andThen (\_ -> Task.succeed state)
+
+        Err _ ->
+            -- A malformed event is dropped (the stream stays alive); never crash the manager.
+            Task.succeed state
+
+
+sendOne : MyRouter msg -> Entitlement -> MySub msg -> Task x ()
+sendOne router ent (Listen toMsg) =
+    Platform.sendToApp router (toMsg ent)
