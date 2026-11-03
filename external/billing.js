@@ -5,7 +5,7 @@
 // __canopy_call / __canopy_cancel ABI, module "Billing", methods getProducts / purchase /
 // restore (one-shot Cmds via Native.Module.call) and entitlementChanges (a streaming Sub via
 // Native.Module.callStreaming). The REAL work lives in the host module:
-//   • Android: com.canopyhost.modules.BillingModule (a FAKE store today; Play Billing later)
+//   • Android: com.canopyhost.modules.BillingModule (billing/native, autolinked; Play Billing v6 with a fake-store fallback)
 //   • iOS:     a future "Billing" NativeModule (StoreKit)
 //
 // So this file is a THIN companion, kept for two reasons:

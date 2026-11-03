@@ -359,9 +359,8 @@ updateSub router subs state =
 
         ( _, Nothing ) ->
             -- First listener: spawn ONE streaming call; each native emit -> sendToSelf. The
-            -- streaming task cannot actually fail (native-module.js's callStreaming resolves
-            -- the Process.Id synchronously), but its declared error type is NM.Error, so we
-            -- absorb it to Never — on the impossible failure we simply keep no pid.
+            -- task fails only with NM.ModuleNotFound (no "Billing" module in this host); we
+            -- absorb it to Never and keep no pid, so no stream runs.
             NM.callStreaming "Billing" "entitlementChanges" Encode.null (\v -> Platform.sendToSelf router v)
                 |> Task.map (\pid -> State (Just pid) subs)
                 |> Task.onError (\_ -> Task.succeed { state | subs = subs })
