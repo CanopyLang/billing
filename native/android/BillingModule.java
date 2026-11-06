@@ -45,7 +45,7 @@ import com.android.billingclient.api.PurchasesUpdatedListener;
 import com.android.billingclient.api.QueryProductDetailsParams;
 import com.android.billingclient.api.QueryPurchasesParams;
 
-import com.canopyhost.CanopyHostJni;
+import com.canopyhost.ModuleReply;
 import com.canopyhost.MainActivity;
 
 import org.json.JSONArray;
@@ -108,10 +108,10 @@ public final class BillingModule {
             ensureConnected(() -> realRestore(callId), () -> safe(callId, () -> fakeRestore(callId)));
             break;
           default:
-            reject(callId, "rejected", "Billing." + method);
+            ModuleReply.err(callId, "rejected", "Billing." + method);
         }
       } catch (Throwable t) {
-        reject(callId, "rejected", String.valueOf(t.getMessage()));
+        ModuleReply.err(callId, "rejected", String.valueOf(t.getMessage()));
       }
     });
   }
@@ -155,12 +155,12 @@ public final class BillingModule {
           products.put(productToJson(cachedProduct));
           JSONObject out = new JSONObject();
           out.put("products", products);
-          resolve(callId, out.toString());
+          ModuleReply.ok(callId, out.toString());
           nativeEmit(entitlementJson());
         } else {
           fakeGetProducts(callId); // no product configured for this app → dev catalog
         }
-      } catch (Exception e) { reject(callId, "rejected", String.valueOf(e.getMessage())); }
+      } catch (Exception e) { ModuleReply.err(callId, "rejected", String.valueOf(e.getMessage())); }
     }));
   }
 
@@ -179,9 +179,9 @@ public final class BillingModule {
   // ---- real purchase ---------------------------------------------------------
 
   private static void realPurchase(JSONObject args, String callId) {
-    if (!PRODUCT_ID.equals(args.optString("productId", ""))) { reject(callId, "item_unavailable", args.optString("productId")); return; }
+    if (!PRODUCT_ID.equals(args.optString("productId", ""))) { ModuleReply.err(callId, "item_unavailable", args.optString("productId")); return; }
     if (cachedProduct == null) { safe(callId, () -> fakePurchase(args, callId)); return; }
-    if (isActive()) { reject(callId, "already_owned", PRODUCT_ID); return; }
+    if (isActive()) { ModuleReply.err(callId, "already_owned", PRODUCT_ID); return; }
     pendingPurchaseCallId = callId;
     MAIN.post(() -> {
       Activity act = MainActivity.current();
@@ -222,8 +222,8 @@ public final class BillingModule {
     String cid = pendingPurchaseCallId;
     pendingPurchaseCallId = null;
     if (cid == null) return;
-    if (resultJson != null) resolve(cid, resultJson);
-    else reject(cid, code, msg);
+    if (resultJson != null) ModuleReply.ok(cid, resultJson);
+    else ModuleReply.err(cid, code, msg);
   }
 
   private static String entitlementPurchaseJson() {
@@ -257,9 +257,9 @@ public final class BillingModule {
               }
             }
             String json = entitlementJson(); // merged with any persisted dev grant
-            resolve(callId, json);
+            ModuleReply.ok(callId, json);
             nativeEmit(json);
-          } catch (Exception e) { reject(callId, "rejected", String.valueOf(e.getMessage())); }
+          } catch (Exception e) { ModuleReply.err(callId, "rejected", String.valueOf(e.getMessage())); }
         }));
   }
 
@@ -277,14 +277,14 @@ public final class BillingModule {
     products.put(product);
     JSONObject out = new JSONObject();
     out.put("products", products);
-    resolve(callId, out.toString());
+    ModuleReply.ok(callId, out.toString());
     nativeEmit(entitlementJson());
   }
 
   private static void fakePurchase(JSONObject args, String callId) throws Exception {
     String productId = args.optString("productId", "");
-    if (!PRODUCT_ID.equals(productId)) { reject(callId, "item_unavailable", productId); return; }
-    if (isActive()) { reject(callId, "already_owned", productId); return; }
+    if (!PRODUCT_ID.equals(productId)) { ModuleReply.err(callId, "item_unavailable", productId); return; }
+    if (isActive()) { ModuleReply.err(callId, "already_owned", productId); return; }
     persist(true, productId);
     JSONObject entitlement = new JSONObject();
     entitlement.put("isActive", true);
@@ -293,13 +293,13 @@ public final class BillingModule {
     purchase.put("productId", productId);
     purchase.put("transactionId", "dev-txn-" + System.currentTimeMillis());
     purchase.put("entitlement", entitlement);
-    resolve(callId, purchase.toString());
+    ModuleReply.ok(callId, purchase.toString());
     nativeEmit(entitlement.toString());
   }
 
   private static void fakeRestore(String callId) throws Exception {
     String json = entitlementJson();
-    resolve(callId, json);
+    ModuleReply.ok(callId, json);
     nativeEmit(json);
   }
 
@@ -331,22 +331,7 @@ public final class BillingModule {
   /** Run a throwing fallback, turning any error into a reject (keeps invoke() noexcept). */
   private interface ThrowingRun { void run() throws Exception; }
   private static void safe(String callId, ThrowingRun r) {
-    try { r.run(); } catch (Throwable t) { reject(callId, "rejected", String.valueOf(t.getMessage())); }
-  }
-
-  private static void resolve(String callId, String resultJson) {
-    CanopyHostJni.resolveModule(callId, "", resultJson);
-  }
-
-  private static void reject(String callId, String code, String message) {
-    try {
-      JSONObject err = new JSONObject();
-      err.put("code", code);
-      err.put("message", message == null ? "" : message);
-      CanopyHostJni.resolveModule(callId, err.toString(), "");
-    } catch (Exception e) {
-      CanopyHostJni.resolveModule(callId, "{\"code\":\"rejected\"}", "");
-    }
+    try { r.run(); } catch (Throwable t) { ModuleReply.err(callId, "rejected", String.valueOf(t.getMessage())); }
   }
 
   private BillingModule() {}

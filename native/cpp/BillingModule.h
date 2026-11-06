@@ -29,6 +29,10 @@
 //     the entitlement changes (after a purchase, a restore, or a real out-of-band refund).
 //   • cancel(callId): drops the stream sink (Process.kill → __canopy_cancel). A terminal
 //     {"$done":true} is never sent for a live entitlement feed; it ends only on unsubscribe.
+//   • onRuntimeShutdown(): the runtime that subscribed is gone (reload, activity recreate, cold
+//     boot over an old runtime): every sink is dropped, so no listener outlives its runtime. The
+//     cached entitlement stays (it describes the store, not the runtime) and primes the next
+//     runtime's first subscriber.
 //
 // Depends only on the portable CanopyModules.h + the Android CanopyJni.h (for the shared
 // jni pending table / callJavaModule / jniEnv). iOS would implement a "Billing" NativeModule
@@ -54,6 +58,10 @@ class BillingModule : public NativeModule {
   std::string name() const override { return "Billing"; }
   bool invoke(CallContext& ctx) override;
   void cancel(const std::string& callId) override;
+  void onRuntimeShutdown() override;
+
+  // Live entitlementChanges subscribers (tests and diagnostics).
+  std::size_t subscriberCount();
 
   // Push one entitlement event to every live stream sink, caching it to prime future
   // subscribers. Called by the free billingEmitEntitlement() (which the JNI export forwards

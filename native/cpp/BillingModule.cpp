@@ -85,6 +85,19 @@ void BillingModule::cancel(const std::string& callId) {
 #endif
 }
 
+void BillingModule::onRuntimeShutdown() {
+  // Every sink belongs to the runtime being freed: drop them all (a later emit must not call into
+  // a dead runtime's completions, nor count them as listeners). Parked one-shots in the shared jni
+  // table are the registry's to forget. The entitlement cache stays, to prime the next runtime.
+  std::lock_guard<std::mutex> g(mu_);
+  streams_.clear();
+}
+
+std::size_t BillingModule::subscriberCount() {
+  std::lock_guard<std::mutex> g(mu_);
+  return streams_.size();
+}
+
 void BillingModule::emit(const std::string& entitlementJson) {
   std::vector<Complete> sinks;
   {
